@@ -1,0 +1,1386 @@
+local Players    = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInput  = game:GetService("UserInputService")
+local Workspace  = game:GetService("Workspace")
+local CoreGui    = game:GetService("CoreGui")
+local VIM        = game:GetService("VirtualInputManager")
+
+local LP     = Players.LocalPlayer
+local Camera = Workspace.CurrentCamera
+local _env   = (getgenv and getgenv()) or _G
+
+--==[ SELF-CLEANUP ]==--
+-- Re-executing must not stack loops. Beyond the unload hook, sweep RenderStepped
+-- connections from builds that predate it: fingerprint = a closure upvaluing a CFG
+-- table with "AimEnabled" in it.
+local function purgePrevious()
+    if _env.UNIVERSAL_UNLOAD then pcall(_env.UNIVERSAL_UNLOAD) end
+    pcall(function()
+        if not getconnections then return end
+        for _, c in ipairs(getconnections(RunService.RenderStepped)) do
+            local f = c.Function
+            if f and (not islclosure or islclosure(f)) and debug and debug.getupvalues then
+                for _, uv in ipairs(debug.getupvalues(f)) do
+                    if type(uv) == "table" and rawget(uv, "AimEnabled") ~= nil then
+                        c:Disconnect(); break
+                    end
+                end
+            end
+        end
+    end)
+    pcall(function()
+        for _, g in ipairs(CoreGui:GetChildren()) do
+            if g.Name == "UNIVERSAL" or g.Name == "UNIVERSAL_CHAMS" or g.Name == "UNIVERSAL_INTRO" then
+                g:Destroy()
+            end
+        end
+    end)
+    pcall(function() if cleardrawcache then cleardrawcache() end end)
+end
+purgePrevious()
+
+--==[ CONFIG ]==--
+local CFG = {
+    AimEnabled   = true,
+    AutoLock     = true,
+    AimPart      = "Head",
+    AimKey       = Enum.UserInputType.MouseButton2,
+    FOV          = 110,
+    ShowFOV      = true,
+    AimSpeed     = 0.3,
+    AimLower     = 0.5,
+    TeamCheck    = true,
+    VisibleCheck = true,
+    Sticky       = true,
+
+    TriggerBot   = false,
+    TriggerFOV   = 6,
+    TriggerDelay = 0.08,
+
+    ESPEnabled   = true,
+    EnemiesOnly  = true,
+    Boxes        = true,
+    BoxColor     = "Black",
+    Skeleton     = false,
+    Labels       = "Name",
+    Health       = "Bar + HP",
+    HPColor      = "White",
+    HPSource     = "Auto",
+    Tracers      = false,
+    Chams        = false,
+    MaxDistance  = 1200,
+
+    -- Streamer mode hides everything this script draws -- panel, ESP, FOV circle -- while
+    -- leaving the aimbot itself running.
+    StreamerMode = false,
+    AutoSave     = true,
+    Keys = {
+        Panel    = Enum.KeyCode.RightShift,
+        Streamer = Enum.KeyCode.F4,
+        Aim      = Enum.KeyCode.F1,
+        Trigger  = Enum.KeyCode.F2,
+        ESP      = Enum.KeyCode.F3,
+    },
+}
+
+local AIM_PARTS    = { "Head", "Torso", "HumanoidRootPart" }
+local LABEL_MODES  = { "Name", "Name + Dist", "Off" }
+local HEALTH_MODES = { "Bar", "Bar + HP", "Off" }
+local HP_SOURCES   = { "Auto", "Humanoid", "Custom" }
+_env.UNIVERSAL_CFG = CFG
+
+--==[ LIFECYCLE ]==--
+local conns    = {}
+local drawings = {}
+local function conn(signal, fn) local c = signal:Connect(fn); conns[#conns+1] = c; return c end
+-- Properties are set individually: ZIndex and Font are missing from some executors'
+-- Drawing implementations, and one unsupported key must not kill the whole script.
+local function draw(class, props)
+    local d = Drawing.new(class)
+    for k, v in pairs(props) do pcall(function() d[k] = v end) end
+    drawings[#drawings+1] = d
+    return d
+end
+
+--==[ HEALTH ]==--
+-- Humanoid.Health is only the truth in games that actually use it. Games with custom
+-- damage systems pin the Humanoid at 100 and keep real HP in an attribute or a
+-- NumberValue, which is why a Humanoid-only bar reads full while someone is nearly dead.
+-- Resolve in that order and, when no source can be found, report nothing so the bar
+-- hides instead of lying. Targeting uses this too, so a corpse the Humanoid still calls
+-- alive is correctly treated as dead.
+local HP_KEYS     = { "Health", "HP", "Hp", "CurrentHealth", "health", "hp" }
+local HP_MAX_KEYS = { "MaxHealth", "MaxHP", "MaxHp", "maxHealth", "maxHp" }
+local hpPeak = {}
+
+local function attrLookup(inst, keys)
+    if not inst then return nil end
+    for _, k in ipairs(keys) do
+        local v = inst:GetAttribute(k)
+        if type(v) == "number" then return v end
+    end
+    return nil
+end
+
+local function valueLookup(inst, keys)
+    if not inst then return nil end
+    for _, k in ipairs(keys) do
+        local o = inst:FindFirstChild(k)
+        if o and (o:IsA("NumberValue") or o:IsA("IntValue")) then return o.Value end
+    end
+    return nil
+end
+
+local function computeHealth(plr, char)
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local cur, max
+
+    if CFG.HPSource ~= "Humanoid" then
+        local stats = plr:FindFirstChild("leaderstats")
+        cur = attrLookup(char, HP_KEYS) or attrLookup(plr, HP_KEYS)
+            or valueLookup(char, HP_KEYS) or valueLookup(plr, HP_KEYS) or valueLookup(stats, HP_KEYS)
+        if cur then
+            max = attrLookup(char, HP_MAX_KEYS) or attrLookup(plr, HP_MAX_KEYS)
+                or valueLookup(char, HP_MAX_KEYS) or valueLookup(plr, HP_MAX_KEYS)
+        end
+    end
+
+    if not cur and CFG.HPSource ~= "Custom" and hum then
+        cur, max = hum.Health, hum.MaxHealth
+    end
+    if not cur then return nil end
+
+    if (not max or max <= 0) and hum and hum.MaxHealth > 0 then max = hum.MaxHealth end
+    -- No declared maximum anywhere: the highest value this player has ever shown is the
+    -- best estimate of full health.
+    local peak = math.max(hpPeak[plr] or 0, cur, max or 0)
+    hpPeak[plr] = peak
+    if not max or max <= 0 then max = peak end
+    if max <= 0 then return nil end
+
+    return math.clamp(cur, 0, max), max
+end
+
+-- Targeting calls this for every player in three loops a frame, and each miss walks a
+-- dozen attribute and child lookups. A 50ms cache keeps that off the frame budget while
+-- still refreshing the bar ~20 times a second.
+local hpCache = {}
+local function healthOf(plr, char)
+    local c = hpCache[plr]
+    local now = os.clock()
+    if c and c.char == char and now - c.t < 0.05 then return c.cur, c.max end
+    local cur, max = computeHealth(plr, char)
+    hpCache[plr] = { char = char, t = now, cur = cur, max = max }
+    return cur, max
+end
+
+--==[ TARGETING ]==--
+local function getPart(char, want)
+    if not char then return nil end
+    if want == "Torso" then
+        return char:FindFirstChild("Torso")
+            or char:FindFirstChild("UpperTorso")
+            or char:FindFirstChild("HumanoidRootPart")
+    end
+    return char:FindFirstChild(want) or char:FindFirstChild("HumanoidRootPart")
+end
+
+-- Teams are game-specific: a Team object (Arsenal) or a string attribute (BloxStrike).
+-- nil on both means FFA, so everyone counts as an enemy.
+local function teamOf(plr)
+    if plr.Team then return plr.Team end
+    return plr:GetAttribute("Team")
+end
+
+local function isEnemy(plr)
+    local mine, theirs = teamOf(LP), teamOf(plr)
+    if not mine or not theirs then return true end
+    return mine ~= theirs
+end
+
+local function alive(plr)
+    if plr:GetAttribute("IsSpectating") then return false end
+    local c = plr.Character
+    if not c or c:GetAttribute("Dead") then return false end
+    if not getPart(c, "HumanoidRootPart") then return false end
+    local h = c:FindFirstChildOfClass("Humanoid")
+    if h and (h.Health <= 0 or h:GetState() == Enum.HumanoidStateType.Dead) then return false end
+    -- A custom damage system leaves the Humanoid reading full on a corpse, which kept the
+    -- ESP drawing a box on a dead body. The resolver knows the real number.
+    local cur = healthOf(plr, c)
+    if cur and cur <= 0 then return false end
+    return true
+end
+
+local function sameTeam(plr)
+    if not CFG.TeamCheck then return false end
+    return not isEnemy(plr)
+end
+
+local function espSkip(plr)
+    if not CFG.EnemiesOnly then return false end
+    return not isEnemy(plr)
+end
+
+-- Line of sight, tested against several points on the target. A head-only ray
+-- false-rejects anyone whose head is clipped by a prop while the rest of them is open.
+local function isVisible(part)
+    if not CFG.VisibleCheck then return true end
+    local char   = part.Parent
+    local origin = Camera.CFrame.Position
+    local rp = RaycastParams.new()
+    rp.FilterType = Enum.RaycastFilterType.Exclude
+    -- Built conditionally: while you are dead LP.Character is nil, and a nil hole in this
+    -- array threw every frame, which froze the whole ESP mid-draw.
+    local ignore = { Camera }
+    if LP.Character then ignore[#ignore+1] = LP.Character end
+    rp.FilterDescendantsInstances = ignore
+
+    local pts = { part.Position }
+    if char then
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        local tor = char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")
+        if hrp then pts[#pts+1] = hrp.Position end
+        if tor then pts[#pts+1] = tor.Position end
+    end
+    for _, p in ipairs(pts) do
+        local hit = Workspace:Raycast(origin, p - origin, rp)
+        if not hit then return true end
+        if hit.Instance:IsDescendantOf(char) then return true end
+        -- Some games keep hitboxes outside the visible model, so the ray lands on a
+        -- sibling part instead of a descendant; close enough counts as visible.
+        if (hit.Position - p).Magnitude <= 5 then return true end
+    end
+    return false
+end
+
+local function aimPoint(part)
+    return part.Position - Vector3.new(0, CFG.AimLower, 0)
+end
+
+local function crosshairDist(pos)
+    local sp, on = Camera:WorldToViewportPoint(pos)
+    if not on or sp.Z <= 0 then return nil end
+    return (Vector2.new(sp.X, sp.Y) - Camera.ViewportSize / 2).Magnitude
+end
+
+-- Walks every valid enemy + its aim part. Return true from fn to stop early.
+local function eachEnemy(fn)
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LP and alive(plr) and not sameTeam(plr) then
+            local part = getPart(plr.Character, CFG.AimPart)
+            if part and fn(plr, part) then return true end
+        end
+    end
+    return false
+end
+
+--==[ AIMBOT ]==--
+local FOVCircle = draw("Circle", {
+    Thickness = 1, NumSides = 64, Radius = CFG.FOV,
+    Filled = false, Visible = false, Color = Color3.fromRGB(255,255,255), Transparency = 0.5,
+})
+
+local currentTarget
+local lastTarget
+local aiming = false
+
+conn(UserInput.InputBegan, function(i) if i.UserInputType == CFG.AimKey then aiming = true end end)
+conn(UserInput.InputEnded, function(i) if i.UserInputType == CFG.AimKey then aiming = false end end)
+
+local function pickTarget()
+    if CFG.Sticky and currentTarget then
+        if alive(currentTarget) and not sameTeam(currentTarget) then
+            local part = getPart(currentTarget.Character, CFG.AimPart)
+            if part then
+                local d = crosshairDist(aimPoint(part))
+                if d and d <= CFG.FOV and isVisible(part) then return part end
+            end
+        end
+        currentTarget = nil
+    end
+
+    local best, bestD, bestPlr
+    eachEnemy(function(plr, part)
+        local d = crosshairDist(aimPoint(part))
+        if d and d <= CFG.FOV and (not bestD or d < bestD) and isVisible(part) then
+            best, bestD, bestPlr = part, d, plr
+        end
+    end)
+    currentTarget = bestPlr
+    return best
+end
+
+-- Aim by driving Camera.CFrame, bound just after the game's own camera update so we win
+-- the frame. Synthetic mouse moves lose to LockCenter games that re-lock every frame.
+-- ROTATION ONLY: changing camera POSITION is what anti-cheats flag.
+pcall(function() RunService:UnbindFromRenderStep("UNIVERSAL_AIM") end)
+RunService:BindToRenderStep("UNIVERSAL_AIM", Enum.RenderPriority.Camera.Value + 1, function()
+    FOVCircle.Radius   = CFG.FOV
+    FOVCircle.Visible  = CFG.ShowFOV and CFG.AimEnabled and not CFG.StreamerMode
+    FOVCircle.Position = Camera.ViewportSize / 2
+
+    if not (CFG.AimEnabled and (CFG.AutoLock or aiming)) then
+        currentTarget, lastTarget = nil, nil
+        return
+    end
+
+    local t = pickTarget()
+    if not t then lastTarget = nil return end
+
+    local cf   = Camera.CFrame
+    local goal = CFrame.new(cf.Position, aimPoint(t))
+    -- Snap on a NEW target so the first shot is already on, then track at AimSpeed.
+    local snap = currentTarget ~= lastTarget
+    lastTarget = currentTarget
+    Camera.CFrame = (snap or CFG.AimSpeed >= 1) and goal or cf:Lerp(goal, CFG.AimSpeed)
+end)
+
+--==[ TRIGGER BOT ]==--
+-- Fire through VirtualInputManager, not mouse1click: these games read Roblox's own input
+-- pipeline and ignore OS-level synthetic clicks. Every DOWN is matched by exactly one UP,
+-- because an unmatched DOWN leaves MouseButton1 stuck and jams the character.
+local mouseHeld = false
+local function setMouse(down)
+    if down == mouseHeld then return end
+    mouseHeld = down
+    local c = Camera.ViewportSize / 2
+    pcall(function() VIM:SendMouseButtonEvent(c.X, c.Y, 0, down, game, 0) end)
+end
+local function releaseMouse() setMouse(false) end
+
+local lastPulse = 0
+conn(RunService.Heartbeat, function()
+    if not CFG.TriggerBot then releaseMouse() return end
+
+    local onTarget = eachEnemy(function(_, part)
+        local d = crosshairDist(aimPoint(part))
+        return d ~= nil and d <= CFG.TriggerFOV and isVisible(part)
+    end)
+    if not onTarget then releaseMouse() return end
+
+    -- Pulse so semi-autos re-fire: hold for TriggerDelay, release a frame, re-press.
+    local now = os.clock()
+    if not mouseHeld then
+        setMouse(true); lastPulse = now
+    elseif now - lastPulse >= math.max(CFG.TriggerDelay, 0.03) then
+        setMouse(false); lastPulse = now
+    end
+end)
+
+--==[ ESP ]==--
+local OUTLINE = Color3.new(0, 0, 0)
+local DIMTEXT = Color3.fromRGB(190, 190, 200)
+local MONO    = 3   -- Drawing font id
+
+-- Every drawing an entry owns is also pushed onto e.all, and hiding walks that list.
+-- Do NOT go back to iterating the entry with pairs() and branching on type(): this
+-- executor's Drawing objects ARE Lua tables, so a type check cannot tell a drawing apart
+-- from a nested list of them. That silently turned hiding into a no-op and left boxes
+-- frozen on screen wherever a target happened to die.
+local esp = {}
+local function newESP()
+    local e = { all = {} }
+    local function add(key, class, props)
+        local d = draw(class, props)
+        e[key] = d
+        e.all[#e.all + 1] = d
+        return d
+    end
+    add("boxO", "Square", { Thickness = 5, Filled = false, Visible = false, Color = OUTLINE, Transparency = 0.4, ZIndex = 1 })
+    add("box",  "Square", { Thickness = 3, Filled = false, Visible = false, ZIndex = 2 })
+    add("hpO",  "Square", { Thickness = 1, Filled = true,  Visible = false, Color = OUTLINE, Transparency = 0.7, ZIndex = 2 })
+    add("hp",   "Square", { Thickness = 1, Filled = true,  Visible = false, ZIndex = 3 })
+    add("name", "Text", { Size = 13, Font = MONO, Center = true, Outline = true, Visible = false, ZIndex = 4 })
+    add("dist", "Text", { Size = 12, Font = MONO, Center = true, Outline = true, Visible = false, Color = DIMTEXT, ZIndex = 4 })
+    add("hpTx", "Text", { Size = 11, Font = MONO, Center = true, Outline = true, Visible = false, ZIndex = 4 })
+    add("trac", "Line", { Thickness = 1, Visible = false, Transparency = 0.6, ZIndex = 1 })
+    return e
+end
+
+local function hideESP(e)
+    for _, d in ipairs(e.all) do d.Visible = false end
+end
+
+local function teamColor(plr)
+    return isEnemy(plr) and Color3.fromRGB(255, 80, 80) or Color3.fromRGB(90, 170, 255)
+end
+
+-- Palette. "Team" and "Health" are computed per player per frame; the rest are fixed.
+-- Entries carrying a/b are the dynamic ones and render as a split swatch in the panel.
+local COLORS = {
+    { name = "Team",   a = Color3.fromRGB(255, 80, 80), b = Color3.fromRGB(90, 170, 255) },
+    { name = "Black",  c = Color3.fromRGB(0, 0, 0) },
+    { name = "White",  c = Color3.fromRGB(235, 235, 240) },
+    { name = "Red",    c = Color3.fromRGB(255, 70, 70) },
+    { name = "Orange", c = Color3.fromRGB(255, 145, 50) },
+    { name = "Yellow", c = Color3.fromRGB(240, 220, 70) },
+    { name = "Green",  c = Color3.fromRGB(90, 220, 110) },
+    { name = "Cyan",   c = Color3.fromRGB(80, 220, 230) },
+    { name = "Blue",   c = Color3.fromRGB(90, 150, 255) },
+    { name = "Purple", c = Color3.fromRGB(175, 110, 255) },
+    { name = "Pink",   c = Color3.fromRGB(255, 110, 190) },
+}
+local HP_COLORS = { { name = "Health", a = Color3.fromRGB(255, 70, 70), b = Color3.fromRGB(90, 220, 110) } }
+local COLOR_MAP = {}
+for i, o in ipairs(COLORS) do
+    if o.c then COLOR_MAP[o.name] = o.c; HP_COLORS[#HP_COLORS+1] = o end
+end
+
+local function colorFor(key, plr, pct)
+    local name = CFG[key]
+    if name == "Team"   then return teamColor(plr) end
+    if name == "Health" then return Color3.fromHSV((pct or 1) * 0.33, 0.85, 1) end
+    return COLOR_MAP[name] or Color3.new(1, 1, 1)
+end
+
+-- Outlines back the ESP with the opposite tone so it stays readable on any scenery:
+-- a black box would disappear into dark geometry if it were also black-backed. It is a
+-- thin halo by design -- 1px either side of the fill and semi-transparent -- so the box
+-- still reads as its own color rather than as the outline's.
+local function outlineFor(col)
+    local lum = col.R * 0.299 + col.G * 0.587 + col.B * 0.114
+    return lum < 0.25 and Color3.fromRGB(240, 240, 245) or OUTLINE
+end
+
+-- Skeleton bones by part name, R15 first then R6. Pairs whose parts are missing are
+-- skipped, so one list covers both rigs without needing to detect which is in use.
+local BONES = {
+    { "Head", "UpperTorso" }, { "UpperTorso", "LowerTorso" },
+    { "UpperTorso", "LeftUpperArm" }, { "LeftUpperArm", "LeftLowerArm" }, { "LeftLowerArm", "LeftHand" },
+    { "UpperTorso", "RightUpperArm" }, { "RightUpperArm", "RightLowerArm" }, { "RightLowerArm", "RightHand" },
+    { "LowerTorso", "LeftUpperLeg" }, { "LeftUpperLeg", "LeftLowerLeg" }, { "LeftLowerLeg", "LeftFoot" },
+    { "LowerTorso", "RightUpperLeg" }, { "RightUpperLeg", "RightLowerLeg" }, { "RightLowerLeg", "RightFoot" },
+    { "Head", "Torso" }, { "Torso", "Left Arm" }, { "Torso", "Right Arm" },
+    { "Torso", "Left Leg" }, { "Torso", "Right Leg" },
+}
+
+-- Chams. Roblox stops rendering past ~31 Highlights, so they are created lazily and
+-- only for players actually being drawn.
+local chamsFolder = Instance.new("Folder")
+chamsFolder.Name = "UNIVERSAL_CHAMS"
+pcall(function() chamsFolder.Parent = CoreGui end)
+local chams = {}
+local function setChams(plr, char, col)
+    local hl = chams[plr]
+    if not CFG.Chams then
+        if hl then hl.Enabled = false end
+        return
+    end
+    if not hl then
+        hl = Instance.new("Highlight")
+        hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        hl.FillTransparency = 0.65
+        hl.OutlineTransparency = 0
+        hl.Parent = chamsFolder
+        chams[plr] = hl
+    end
+    hl.Adornee = char
+    hl.FillColor, hl.OutlineColor = col, col
+    hl.Enabled = true
+end
+
+-- Screen-space box from the character's real 3D bounds. The old head-to-root guess
+-- (width = height/2) drifted badly when crouched, prone or viewed off-axis.
+local BOX_CORNERS = {
+    Vector3.new( 1, 1, 1), Vector3.new( 1, 1,-1), Vector3.new( 1,-1, 1), Vector3.new( 1,-1,-1),
+    Vector3.new(-1, 1, 1), Vector3.new(-1, 1,-1), Vector3.new(-1,-1, 1), Vector3.new(-1,-1,-1),
+}
+local MAX_CHAR_SIZE = 40   -- studs across; a standing R15 is about 6
+
+local function screenBox(char)
+    local ok, cf, size = pcall(function() return char:GetBoundingBox() end)
+    if not ok or not cf then return nil end
+    -- A ragdolling or despawning character's limbs scatter across the map, and its bounds
+    -- explode with them. That was the giant box: the model is technically still there, so
+    -- nothing hid it. Anything this large is not a person any more.
+    if size.Magnitude > MAX_CHAR_SIZE then return nil end
+
+    local ext = size / 2
+    local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
+    for _, c in ipairs(BOX_CORNERS) do
+        local world = cf:PointToWorldSpace(Vector3.new(ext.X * c.X, ext.Y * c.Y, ext.Z * c.Z))
+        local sp = Camera:WorldToViewportPoint(world)
+        -- One corner behind the camera plane inverts its projection and smears the box
+        -- across the screen, so the whole box is dropped rather than partly trusted.
+        if sp.Z <= 0 then return nil end
+        minX, maxX = math.min(minX, sp.X), math.max(maxX, sp.X)
+        minY, maxY = math.min(minY, sp.Y), math.max(maxY, sp.Y)
+    end
+
+    local w, h = maxX - minX, maxY - minY
+    local vp = Camera.ViewportSize
+    if w <= 0 or h <= 0 or w > vp.X * 2 or h > vp.Y * 2 then return nil end
+    return minX, minY, w, h
+end
+
+-- Bone lines are allocated on first use, not up front: that is 19 more drawings per
+-- player and most sessions never turn the skeleton on.
+local function drawSkeleton(e, char, col)
+    if not e.bones then
+        e.bones = {}
+        for i = 1, #BONES do
+            local l = draw("Line", { Thickness = 1, Visible = false, ZIndex = 2 })
+            e.bones[i] = l
+            e.all[#e.all + 1] = l
+        end
+    end
+    for i, b in ipairs(BONES) do
+        local line = e.bones[i]
+        local p0, p1 = char:FindFirstChild(b[1]), char:FindFirstChild(b[2])
+        if p0 and p1 and p0:IsA("BasePart") and p1:IsA("BasePart") then
+            local a = Camera:WorldToViewportPoint(p0.Position)
+            local c = Camera:WorldToViewportPoint(p1.Position)
+            if a.Z > 0 and c.Z > 0 then
+                line.From, line.To = Vector2.new(a.X, a.Y), Vector2.new(c.X, c.Y)
+                line.Color, line.Visible = col, true
+            else
+                line.Visible = false
+            end
+        else
+            line.Visible = false
+        end
+    end
+end
+local function hideSkeleton(e)
+    if not e.bones then return end
+    for _, l in ipairs(e.bones) do l.Visible = false end
+end
+
+local function clearPlayer(plr, e)
+    hideESP(e)
+    if chams[plr] then chams[plr].Enabled = false end
+end
+
+conn(RunService.RenderStepped, function()
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr == LP then continue end
+        local e = esp[plr]; if not e then e = newESP(); esp[plr] = e end
+
+        local char = plr.Character
+        if CFG.StreamerMode or not (CFG.ESPEnabled and alive(plr)) or espSkip(plr) then
+            clearPlayer(plr, e)
+            continue
+        end
+
+        -- The character can be torn down between the alive() check and here, on death or
+        -- respawn. Indexing a nil root then threw mid-loop and left every drawing frozen
+        -- exactly as it was -- the box that "stays".
+        local root = getPart(char, "HumanoidRootPart")
+        if not root then clearPlayer(plr, e); continue end
+
+        local dist = (Camera.CFrame.Position - root.Position).Magnitude
+        local x, y, w, h = screenBox(char)
+        if not x or dist > CFG.MaxDistance then
+            clearPlayer(plr, e)
+            continue
+        end
+
+        local col  = colorFor("BoxColor", plr)
+        local team = teamColor(plr)
+        local cx   = x + w / 2
+        setChams(plr, char, col)
+
+        if CFG.Skeleton then drawSkeleton(e, char, col) else hideSkeleton(e) end
+
+        e.box.Visible, e.boxO.Visible = CFG.Boxes, CFG.Boxes
+        if CFG.Boxes then
+            e.box.Size, e.box.Position, e.box.Color = Vector2.new(w, h), Vector2.new(x, y), col
+            e.boxO.Size, e.boxO.Position, e.boxO.Color = e.box.Size, e.box.Position, outlineFor(col)
+        end
+
+        e.name.Visible = CFG.Labels ~= "Off"
+        if e.name.Visible then
+            e.name.Text = plr.DisplayName
+            e.name.Position = Vector2.new(cx, y - 16)
+            e.name.Color = team
+        end
+
+        local cur, max = nil, nil
+        if CFG.Health ~= "Off" then cur, max = healthOf(plr, char) end
+        local showHP = cur ~= nil
+        e.hpO.Visible, e.hp.Visible = showHP, showHP
+        e.hpTx.Visible = showHP and CFG.Health == "Bar + HP"
+        if showHP then
+            local pct = math.clamp(cur / max, 0, 1)
+            local barH = math.max(h, 4)
+            local col2 = colorFor("HPColor", plr, pct)
+            e.hpO.Position = Vector2.new(x - 8, y - 1)
+            e.hpO.Size     = Vector2.new(5, barH + 2)
+            e.hpO.Color    = outlineFor(col2)
+            e.hp.Position  = Vector2.new(x - 7, y + barH * (1 - pct))
+            e.hp.Size      = Vector2.new(3, barH * pct)
+            e.hp.Color     = col2
+            if e.hpTx.Visible then
+                e.hpTx.Text     = tostring(math.floor(cur + 0.5))
+                e.hpTx.Color    = col2
+                e.hpTx.Position = Vector2.new(x - 22, y + barH * (1 - pct) - 5)
+            end
+        end
+
+        e.dist.Visible = CFG.Labels == "Name + Dist"
+        if e.dist.Visible then
+            e.dist.Text = ("%dm"):format(dist)
+            e.dist.Position = Vector2.new(cx, y + h + 2)
+        end
+
+        e.trac.Visible = CFG.Tracers
+        if CFG.Tracers then
+            e.trac.From  = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y)
+            e.trac.To    = Vector2.new(cx, y + h)
+            e.trac.Color = col
+        end
+    end
+end)
+
+local function dropPlayer(plr)
+    if esp[plr] then
+        for _, d in ipairs(esp[plr].all) do pcall(function() d:Remove() end) end
+        esp[plr] = nil
+    end
+    if chams[plr] then chams[plr]:Destroy(); chams[plr] = nil end
+    hpPeak[plr], hpCache[plr] = nil, nil
+end
+conn(Players.PlayerRemoving, dropPlayer)
+
+--==[ UI ]==--
+-- Flat and square: no rounding, no gradients, no glow. State reads as fill vs outline.
+local gui = Instance.new("ScreenGui")
+gui.Name = "UNIVERSAL"; gui.ResetOnSpawn = false; gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+pcall(function() gui.Parent = CoreGui end)
+if not gui.Parent then gui.Parent = LP:WaitForChild("PlayerGui") end
+
+local function mk(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props) do o[k] = v end
+    o.Parent = parent
+    return o
+end
+
+local C = {
+    bg   = Color3.fromRGB(14, 14, 16),
+    line = Color3.fromRGB(40, 40, 46),
+    row  = Color3.fromRGB(22, 22, 26),
+    txt  = Color3.fromRGB(198, 198, 204),
+    dim  = Color3.fromRGB(112, 112, 122),
+    on   = Color3.fromRGB(226, 226, 232),
+}
+local W     = 208
+local ROW   = 22
+local PAD   = 7
+local FONT  = Enum.Font.RobotoMono   -- panel: monospace, so columns of values line up
+local TITLE = Enum.Font.Michroma     -- wordmark: wide and squared off
+
+local TweenService = game:GetService("TweenService")
+
+local frame = mk("Frame", {
+    Size = UDim2.fromOffset(W, 0), Position = UDim2.fromOffset(40, 120),
+    BackgroundColor3 = C.bg, BorderSizePixel = 0, AutomaticSize = Enum.AutomaticSize.Y,
+}, gui)
+mk("UIStroke", { Color = C.line, Thickness = 1 }, frame)
+mk("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, frame)
+mk("UIPadding", {
+    PaddingTop = UDim.new(0, PAD), PaddingBottom = UDim.new(0, PAD),
+    PaddingLeft = UDim.new(0, PAD), PaddingRight = UDim.new(0, PAD),
+}, frame)
+
+-- Every control registers a refresher, so loading a config can push the new values back
+-- into the panel instead of leaving the rows showing stale state.
+local refreshers = {}
+local function refreshAll() for _, f in ipairs(refreshers) do f() end end
+
+-- Assigned once the config section exists. Controls capture it as an upvalue, so the
+-- later assignment reaches them; until then, changing a setting simply saves nothing.
+local markDirty = function() end
+
+-- This ScreenGui starts below the topbar, so its 0.5 sits half an inset lower than the
+-- real screen centre. Correct for that, then lift a little further above it.
+local SPAWN_LIFT = 40
+local SPAWN_Y    = -(game:GetService("GuiService"):GetGuiInset().Y / 2) - SPAWN_LIFT
+local SLIDE_TIME = 0.55
+
+-- Where the panel returns to. Updated when you finish dragging, so hiding and re-showing
+-- brings it back where you left it rather than to the spawn corner.
+local shownPos = UDim2.new(0, 0, 0.5, SPAWN_Y)
+
+-- One slide, used by the intro entrance, the hide key and streamer mode alike.
+local panelHidden = false
+local function syncPanel(animate)
+    local show   = not (panelHidden or CFG.StreamerMode)
+    local hidden = UDim2.new(0, -W - 30, shownPos.Y.Scale, shownPos.Y.Offset)
+    local target = show and shownPos or hidden
+    if not animate then
+        frame.Position = target
+        frame.Visible  = show
+        return
+    end
+    if show then frame.Visible = true end
+    local tw = TweenService:Create(
+        frame,
+        TweenInfo.new(SLIDE_TIME, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
+        { Position = target }
+    )
+    tw:Play()
+    if not show then
+        -- Only actually hide once it is off screen, and only if it was not re-shown
+        -- part way through the slide.
+        tw.Completed:Connect(function()
+            if panelHidden or CFG.StreamerMode then frame.Visible = false end
+        end)
+    end
+end
+
+local titleBar = mk("Frame", {
+    Size = UDim2.new(1, 0, 0, 18), BackgroundTransparency = 1, LayoutOrder = 0,
+}, frame)
+mk("TextLabel", {
+    Size = UDim2.new(1, -20, 1, 0), BackgroundTransparency = 1, Text = "seg homemade",
+    Font = TITLE, TextSize = 12, TextColor3 = C.txt, TextXAlignment = Enum.TextXAlignment.Left,
+}, titleBar)
+local collapseBtn = mk("TextButton", {
+    Size = UDim2.fromOffset(18, 18), Position = UDim2.new(1, -18, 0, 0),
+    BackgroundTransparency = 1, Text = "-", Font = FONT, TextSize = 14,
+    TextColor3 = C.dim, AutoButtonColor = false,
+}, titleBar)
+
+do
+    local dragging, off
+    conn(titleBar.InputBegan, function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            -- The spawn position anchors the panel by its middle-left. Drop that on the
+            -- first drag, or every drag would jump by half the panel height.
+            if frame.AnchorPoint.Y ~= 0 then
+                local ap = frame.AbsolutePosition
+                frame.AnchorPoint = Vector2.zero
+                frame.Position = UDim2.fromOffset(ap.X, ap.Y)
+            end
+            dragging = true; off = Vector2.new(i.Position.X, i.Position.Y) - frame.AbsolutePosition
+        end
+    end)
+    conn(UserInput.InputChanged, function(i)
+        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+            frame.Position = UDim2.fromOffset(i.Position.X - off.X, i.Position.Y - off.Y)
+        end
+    end)
+    conn(UserInput.InputEnded, function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            if dragging then shownPos = frame.Position end
+            dragging = false
+        end
+    end)
+end
+
+mk("Frame", {
+    Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.line, BorderSizePixel = 0, LayoutOrder = 1,
+}, frame)
+
+-- Height-capped scroller, so the bottom stays reachable however many sections are open.
+local scroller = mk("ScrollingFrame", {
+    Size = UDim2.new(1, 0, 0, 0), BackgroundTransparency = 1, BorderSizePixel = 0,
+    ScrollBarThickness = 2, ScrollBarImageColor3 = C.line, ScrollBarImageTransparency = 0,
+    CanvasSize = UDim2.new(), ScrollingDirection = Enum.ScrollingDirection.Y, LayoutOrder = 2,
+}, frame)
+local scrollLayout = mk("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, scroller)
+local MAX_PANEL_H = 320
+local function fitScroller()
+    local h = scrollLayout.AbsoluteContentSize.Y
+    scroller.CanvasSize = UDim2.fromOffset(0, h)
+    scroller.Size = UDim2.new(1, 0, 0, math.min(h, MAX_PANEL_H))
+end
+conn(scrollLayout:GetPropertyChangedSignal("AbsoluteContentSize"), fitScroller)
+
+conn(collapseBtn.MouseButton1Click, function()
+    scroller.Visible = not scroller.Visible
+    collapseBtn.Text = scroller.Visible and "-" or "+"
+end)
+
+local order = 2
+local function nextOrder() order = order + 1; return order end
+local currentBody
+local function sectionParent() return currentBody or scroller end
+
+-- A section owns every control added after it until the next one. Sections spawn
+-- collapsed, so the panel opens as three header lines and grows only into whatever you
+-- reach for.
+--
+-- The body stays Visible and clips its children, with only its HEIGHT animated. Hiding
+-- it instead would be simpler, but an invisible frame reports no content size, so there
+-- would be nothing to measure when opening it back up.
+local OPEN_TIME = 0.22
+
+local function header(text, startOpen)
+    if startOpen == nil then startOpen = false end
+    local bar = mk("TextButton", {
+        Size = UDim2.new(1, 0, 0, 18), BackgroundTransparency = 1,
+        Text = "", AutoButtonColor = false, LayoutOrder = nextOrder(),
+    }, scroller)
+    local sign = mk("TextLabel", {
+        Size = UDim2.fromOffset(10, 18), BackgroundTransparency = 1,
+        Text = startOpen and "-" or "+", Font = FONT, TextSize = 12, TextColor3 = C.dim,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, bar)
+    local name = mk("TextLabel", {
+        Size = UDim2.new(1, -12, 1, 0), Position = UDim2.fromOffset(12, 0), BackgroundTransparency = 1,
+        Text = text:upper(), Font = FONT, TextSize = 11, TextColor3 = C.dim,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, bar)
+    local body = mk("Frame", {
+        Size = UDim2.new(1, 0, 0, 0), BackgroundTransparency = 1, ClipsDescendants = true,
+        AutomaticSize = Enum.AutomaticSize.None, LayoutOrder = nextOrder(),
+    }, scroller)
+    local bodyLayout = mk("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, body)
+
+    local open = startOpen
+    local function contentH() return bodyLayout.AbsoluteContentSize.Y end
+    -- Keep an open section matched to its content as controls are added during build.
+    conn(bodyLayout:GetPropertyChangedSignal("AbsoluteContentSize"), function()
+        if open then body.Size = UDim2.new(1, 0, 0, contentH()) end
+    end)
+
+    conn(bar.MouseButton1Click, function()
+        open = not open
+        sign.Text = open and "-" or "+"
+        local info = TweenInfo.new(OPEN_TIME, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+        TweenService:Create(body, info, { Size = UDim2.new(1, 0, 0, open and contentH() or 0) }):Play()
+        -- The label lifts out of dim as its section opens.
+        TweenService:Create(name, info, { TextColor3 = open and C.txt or C.dim }):Play()
+    end)
+    currentBody = body
+    return body
+end
+
+local function rowFrame(class, h)
+    local o = mk(class, {
+        Size = UDim2.new(1, -10, 0, h or ROW), Position = UDim2.fromOffset(10, 0),
+        BackgroundColor3 = C.row, BorderSizePixel = 0, LayoutOrder = nextOrder(),
+    }, sectionParent())
+    if class == "TextButton" then
+        o.Text = ""
+        o.AutoButtonColor = false
+    end
+    return o
+end
+
+local function rowLabel(parent, text, width)
+    return mk("TextLabel", {
+        Size = width or UDim2.new(1, -34, 1, 0), Position = UDim2.fromOffset(6, 0),
+        BackgroundTransparency = 1, Text = text, Font = FONT, TextSize = 12,
+        TextColor3 = C.txt, TextXAlignment = Enum.TextXAlignment.Left,
+    }, parent)
+end
+
+local function toggle(text, key, onChange)
+    local btn = rowFrame("TextButton")
+    rowLabel(btn, text)
+    local box = mk("Frame", {
+        Size = UDim2.fromOffset(10, 10), Position = UDim2.new(1, -17, 0.5, -5),
+        BorderSizePixel = 0,
+    }, btn)
+    local edge = mk("UIStroke", { Thickness = 1 }, box)
+    local function refresh()
+        box.BackgroundColor3 = CFG[key] and C.on or C.bg
+        edge.Color = CFG[key] and C.on or C.dim
+    end
+    refresh()
+    refreshers[#refreshers+1] = refresh
+    conn(btn.MouseButton1Click, function()
+        CFG[key] = not CFG[key]
+        refresh()
+        markDirty()
+        if onChange then onChange() end
+    end)
+end
+
+local function selector(text, key, options)
+    local btn = rowFrame("TextButton")
+    rowLabel(btn, text, UDim2.new(0.45, 0, 1, 0))
+    local val = mk("TextLabel", {
+        Size = UDim2.new(0.55, -12, 1, 0), Position = UDim2.new(0.45, 0, 0, 0),
+        BackgroundTransparency = 1, Text = tostring(CFG[key]), Font = FONT, TextSize = 12,
+        TextColor3 = C.on, TextXAlignment = Enum.TextXAlignment.Right,
+    }, btn)
+    local idx = 1
+    local function refresh()
+        for i, v in ipairs(options) do if v == CFG[key] then idx = i end end
+        val.Text = tostring(CFG[key])
+    end
+    refresh()
+    refreshers[#refreshers+1] = refresh
+    conn(btn.MouseButton1Click, function()
+        idx = idx % #options + 1
+        CFG[key] = options[idx]
+        val.Text = tostring(CFG[key])
+        markDirty()
+    end)
+end
+
+-- Swatch strip: label + selected name on one line, clickable squares below. The
+-- selected swatch is the opaque one with a bright edge.
+local function colorRow(text, key, options)
+    local holder = rowFrame("Frame", 36)
+    mk("TextLabel", {
+        Size = UDim2.new(0.55, -6, 0, 15), Position = UDim2.fromOffset(6, 2),
+        BackgroundTransparency = 1, Text = text, Font = FONT, TextSize = 12,
+        TextColor3 = C.txt, TextXAlignment = Enum.TextXAlignment.Left,
+    }, holder)
+    local val = mk("TextLabel", {
+        Size = UDim2.new(0.45, -12, 0, 15), Position = UDim2.new(0.55, 0, 0, 2),
+        BackgroundTransparency = 1, Text = tostring(CFG[key]), Font = FONT, TextSize = 11,
+        TextColor3 = C.dim, TextXAlignment = Enum.TextXAlignment.Right,
+    }, holder)
+    local strip = mk("Frame", {
+        Size = UDim2.new(1, -12, 0, 12), Position = UDim2.fromOffset(6, 20),
+        BackgroundTransparency = 1,
+    }, holder)
+    mk("UIListLayout", {
+        FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4),
+        SortOrder = Enum.SortOrder.LayoutOrder,
+    }, strip)
+
+    local edges = {}
+    local function refresh()
+        val.Text = tostring(CFG[key])
+        for name, s in pairs(edges) do
+            local sel = (name == CFG[key])
+            s.stroke.Color = sel and C.on or C.line
+            s.btn.BackgroundTransparency = sel and 0 or 0.4
+            for _, half in ipairs(s.halves) do half.BackgroundTransparency = sel and 0 or 0.4 end
+        end
+    end
+
+    for i, opt in ipairs(options) do
+        local btn = mk("TextButton", {
+            Size = UDim2.fromOffset(11, 11), BackgroundColor3 = opt.c or C.bg,
+            BackgroundTransparency = opt.c and 0 or 1, BorderSizePixel = 0,
+            Text = "", AutoButtonColor = false, LayoutOrder = i,
+        }, strip)
+        local stroke = mk("UIStroke", { Color = C.line, Thickness = 1 }, btn)
+        local halves = {}
+        if opt.a then
+            halves[1] = mk("Frame", { Size = UDim2.new(0.5, 0, 1, 0), BackgroundColor3 = opt.a, BorderSizePixel = 0 }, btn)
+            halves[2] = mk("Frame", { Size = UDim2.new(0.5, 0, 1, 0), Position = UDim2.new(0.5, 0, 0, 0), BackgroundColor3 = opt.b, BorderSizePixel = 0 }, btn)
+        end
+        edges[opt.name] = { btn = btn, stroke = stroke, halves = halves }
+        conn(btn.MouseButton1Click, function()
+            CFG[key] = opt.name
+            refresh()
+            markDirty()
+        end)
+    end
+    refresh()
+    refreshers[#refreshers+1] = refresh
+end
+
+local function slider(text, key, minV, maxV, decimals)
+    local holder = rowFrame("Frame", 30)
+    mk("TextLabel", {
+        Size = UDim2.new(0.6, -6, 0, 16), Position = UDim2.fromOffset(6, 2),
+        BackgroundTransparency = 1, Text = text, Font = FONT, TextSize = 12,
+        TextColor3 = C.txt, TextXAlignment = Enum.TextXAlignment.Left,
+    }, holder)
+    local val = mk("TextLabel", {
+        Size = UDim2.new(0.4, -12, 0, 16), Position = UDim2.new(0.6, 0, 0, 2),
+        BackgroundTransparency = 1, Font = FONT, TextSize = 12,
+        TextColor3 = C.dim, TextXAlignment = Enum.TextXAlignment.Right,
+    }, holder)
+    local bar = mk("Frame", {
+        Size = UDim2.new(1, -12, 0, 2), Position = UDim2.fromOffset(6, 22),
+        BackgroundColor3 = C.line, BorderSizePixel = 0,
+    }, holder)
+    local fill = mk("Frame", {
+        Size = UDim2.new((CFG[key] - minV) / (maxV - minV), 0, 1, 0),
+        BackgroundColor3 = C.on, BorderSizePixel = 0,
+    }, bar)
+    -- invisible grab strip, because a 2px track is not clickable on its own
+    local grab = mk("TextButton", {
+        Size = UDim2.new(1, -12, 0, 14), Position = UDim2.fromOffset(6, 16),
+        BackgroundTransparency = 1, Text = "", AutoButtonColor = false,
+    }, holder)
+
+    local function fmt(v) return decimals and ("%." .. decimals .. "f"):format(v) or tostring(math.floor(v)) end
+    local function refresh()
+        val.Text  = fmt(CFG[key])
+        fill.Size = UDim2.new(math.clamp((CFG[key] - minV) / (maxV - minV), 0, 1), 0, 1, 0)
+    end
+    refresh()
+    refreshers[#refreshers+1] = refresh
+
+    local sliding = false
+    local function set(px)
+        local a = math.clamp((px - bar.AbsolutePosition.X) / bar.AbsoluteSize.X, 0, 1)
+        local v = minV + a * (maxV - minV)
+        CFG[key] = decimals and tonumber(("%." .. decimals .. "f"):format(v)) or math.floor(v)
+        fill.Size = UDim2.new(a, 0, 1, 0)
+        val.Text = fmt(CFG[key])
+    end
+    conn(grab.InputBegan, function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            sliding = true; set(i.Position.X)
+        end
+    end)
+    conn(UserInput.InputChanged, function(i)
+        if sliding and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then set(i.Position.X) end
+    end)
+    conn(UserInput.InputEnded, function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            if sliding then markDirty() end
+            sliding = false
+        end
+    end)
+end
+
+--==[ KEYBINDS ]==--
+-- Click a row, then press a key. While a row is listening it swallows that keypress so
+-- the bind does not also fire the action it was just assigned to.
+local listening = nil
+
+local function keybind(text, action)
+    local btn = rowFrame("TextButton")
+    rowLabel(btn, text, UDim2.new(0.5, 0, 1, 0))
+    local val = mk("TextLabel", {
+        Size = UDim2.new(0.5, -12, 1, 0), Position = UDim2.new(0.5, 0, 0, 0),
+        BackgroundTransparency = 1, Font = FONT, TextSize = 11, TextColor3 = C.on,
+        TextXAlignment = Enum.TextXAlignment.Right,
+    }, btn)
+    local function refresh() val.Text = CFG.Keys[action] and CFG.Keys[action].Name or "None" end
+    refresh()
+    refreshers[#refreshers+1] = refresh
+    conn(btn.MouseButton1Click, function()
+        listening = { action = action, refresh = refresh }
+        val.Text = "..."
+    end)
+end
+
+local ACTIONS = {
+    Panel    = function() panelHidden = not panelHidden; syncPanel(true) end,
+    Streamer = function() CFG.StreamerMode = not CFG.StreamerMode; syncPanel(true); refreshAll() end,
+    Aim      = function() CFG.AimEnabled = not CFG.AimEnabled; refreshAll() end,
+    Trigger  = function() CFG.TriggerBot = not CFG.TriggerBot; refreshAll() end,
+    ESP      = function() CFG.ESPEnabled = not CFG.ESPEnabled; refreshAll() end,
+}
+
+conn(UserInput.InputBegan, function(i, gameProcessed)
+    if i.UserInputType ~= Enum.UserInputType.Keyboard then return end
+    if listening then
+        CFG.Keys[listening.action] = i.KeyCode
+        listening.refresh()
+        listening = nil
+        markDirty()
+        return
+    end
+    if gameProcessed then return end   -- typing in chat, not using a hotkey
+    for action, fn in pairs(ACTIONS) do
+        if CFG.Keys[action] == i.KeyCode then fn() return end
+    end
+end)
+
+--==[ CONFIGS ]==--
+-- Saved as JSON under seg_homemade/. Enums cannot survive JSON, so they are written as
+-- their type and name and rebuilt on load.
+local HttpService = game:GetService("HttpService")
+local CFG_DIR = "seg_homemade"
+
+local function hasFS()
+    return writefile and readfile and isfile and listfiles and makefolder and isfolder
+end
+
+local function cfgPath(name) return CFG_DIR .. "/" .. name .. ".json" end
+
+local function encodeCFG()
+    local out = { Keys = {} }
+    for k, v in pairs(CFG) do
+        local t = typeof(v)
+        if t == "number" or t == "boolean" or t == "string" then
+            out[k] = v
+        elseif t == "EnumItem" then
+            out[k] = { __enum = tostring(v.EnumType), name = v.Name }
+        end
+    end
+    for action, kc in pairs(CFG.Keys) do out.Keys[action] = kc.Name end
+    return HttpService:JSONEncode(out)
+end
+
+local function decodeCFG(text)
+    local ok, data = pcall(function() return HttpService:JSONDecode(text) end)
+    if not ok or type(data) ~= "table" then return false end
+    for k, v in pairs(data) do
+        if k == "Keys" and type(v) == "table" then
+            for action, keyName in pairs(v) do
+                -- Indexing an Enum with a name it does not have throws, so an edited or
+                -- half-written file must not reach it unguarded.
+                local good, kc = pcall(function() return Enum.KeyCode[keyName] end)
+                if good and kc and CFG.Keys[action] then CFG.Keys[action] = kc end
+            end
+        elseif type(v) == "table" and v.__enum then
+            local good, e = pcall(function() return Enum[v.__enum][v.name] end)
+            if good and e then CFG[k] = e end
+        elseif CFG[k] ~= nil and type(CFG[k]) == type(v) then
+            -- Type-matched so a hand-edited or corrupt file cannot drop a string into a
+            -- numeric setting and break the render loop.
+            CFG[k] = v
+        end
+    end
+    return true
+end
+
+local function listConfigs()
+    if not hasFS() then return {} end
+    local ok, files = pcall(listfiles, CFG_DIR)
+    if not ok or type(files) ~= "table" then return {} end
+    local names = {}
+    for _, f in ipairs(files) do
+        local n = tostring(f):match("([^/\\]+)%.json$")
+        if n then names[#names+1] = n end
+    end
+    table.sort(names)
+    return names
+end
+
+local function sanitize(name)
+    local clean = (name or ""):gsub("[^%w_%-]", "")
+    return clean ~= "" and clean or "default"
+end
+
+-- The slot that auto-save writes and startup reads. Saving or loading by name re-points
+-- it, so edits follow whichever config you last worked with.
+local activeConfig = "default"
+
+local function saveConfig(name)
+    if not hasFS() then return false end
+    pcall(function() if not isfolder(CFG_DIR) then makefolder(CFG_DIR) end end)
+    return (pcall(function() writefile(cfgPath(name), encodeCFG()) end))
+end
+
+local function loadConfig(name)
+    if not hasFS() then return false end
+    local there = select(2, pcall(isfile, cfgPath(name)))
+    if not there then return false end
+    local ok, text = pcall(readfile, cfgPath(name))
+    return ok and decodeCFG(text) or false
+end
+
+local autoQueued = false
+markDirty = function()
+    if not (CFG.AutoSave and hasFS()) or autoQueued then return end
+    autoQueued = true
+    -- Coalesced: dragging a slider would otherwise write the file every frame.
+    task.delay(1, function()
+        autoQueued = false
+        saveConfig(activeConfig)
+    end)
+end
+
+local function textInput(placeholder, default)
+    local holder = rowFrame("Frame")
+    local box = mk("TextBox", {
+        Size = UDim2.new(1, -12, 1, -6), Position = UDim2.fromOffset(6, 3),
+        BackgroundColor3 = C.bg, BorderSizePixel = 0, Text = default or "",
+        PlaceholderText = placeholder, PlaceholderColor3 = C.dim, ClearTextOnFocus = false,
+        Font = FONT, TextSize = 11, TextColor3 = C.txt,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, holder)
+    mk("UIPadding", { PaddingLeft = UDim.new(0, 5) }, box)
+    mk("UIStroke", { Color = C.line, Thickness = 1 }, box)
+    return box
+end
+
+local function buttonPair(aText, aFn, bText, bFn)
+    local holder = rowFrame("Frame")
+    local function half(text, fn, xScale, xOff)
+        local b = mk("TextButton", {
+            Size = UDim2.new(0.5, -5, 1, -6), Position = UDim2.new(xScale, xOff, 0, 3),
+            BackgroundColor3 = C.bg, BorderSizePixel = 0, Text = text, Font = FONT,
+            TextSize = 11, TextColor3 = C.txt, AutoButtonColor = false,
+        }, holder)
+        mk("UIStroke", { Color = C.line, Thickness = 1 }, b)
+        conn(b.MouseButton1Click, fn)
+    end
+    half(aText, aFn, 0, 6)
+    half(bText, bFn, 0.5, 1)
+end
+
+local function statusRow()
+    local holder = rowFrame("Frame", 16)
+    holder.BackgroundTransparency = 1
+    return mk("TextLabel", {
+        Size = UDim2.new(1, -12, 1, 0), Position = UDim2.fromOffset(6, 0),
+        BackgroundTransparency = 1, Text = "", Font = FONT, TextSize = 10,
+        TextColor3 = C.dim, TextXAlignment = Enum.TextXAlignment.Left,
+    }, holder)
+end
+
+header("Aimbot", false)
+toggle("Enabled", "AimEnabled")
+toggle("Auto Lock", "AutoLock")
+selector("Target", "AimPart", AIM_PARTS)
+slider("FOV", "FOV", 20, 400)
+slider("Speed", "AimSpeed", 0.05, 1.0, 2)
+slider("Lower", "AimLower", 0, 2, 2)
+toggle("Sticky", "Sticky")
+toggle("FOV Circle", "ShowFOV")
+toggle("Team Check", "TeamCheck")
+toggle("Visible Check", "VisibleCheck")
+
+header("Trigger", false)
+toggle("Enabled", "TriggerBot")
+slider("Trigger FOV", "TriggerFOV", 1, 40)
+slider("Fire Delay", "TriggerDelay", 0, 0.5, 2)
+
+header("ESP", false)
+toggle("Enabled", "ESPEnabled")
+toggle("Enemies Only", "EnemiesOnly")
+toggle("Boxes", "Boxes")
+colorRow("Box Color", "BoxColor", COLORS)
+toggle("Skeleton", "Skeleton")
+toggle("Chams", "Chams")
+toggle("Tracers", "Tracers")
+selector("Labels", "Labels", LABEL_MODES)
+selector("Health", "Health", HEALTH_MODES)
+colorRow("HP Color", "HPColor", HP_COLORS)
+selector("HP Source", "HPSource", HP_SOURCES)
+slider("Max Dist", "MaxDistance", 100, 3000)
+
+header("Keybinds", false)
+toggle("Streamer Mode", "StreamerMode", function() syncPanel(true) end)
+keybind("Panel", "Panel")
+keybind("Streamer Mode", "Streamer")
+keybind("Aimbot", "Aim")
+keybind("Trigger", "Trigger")
+keybind("ESP", "ESP")
+
+header("Config", false)
+local nameBox = textInput("config name", "default")
+local status  = statusRow()
+
+toggle("Auto Save", "AutoSave")
+
+buttonPair("Save", function()
+    if not hasFS() then status.Text = "no file access" return end
+    local name = sanitize(nameBox.Text)
+    if saveConfig(name) then
+        activeConfig = name
+        status.Text = "saved " .. name
+    else
+        status.Text = "save failed"
+    end
+end, "Load", function()
+    if not hasFS() then status.Text = "no file access" return end
+    local name = sanitize(nameBox.Text)
+    if loadConfig(name) then
+        activeConfig = name
+        refreshAll(); syncPanel()
+        status.Text = "loaded " .. name
+    else
+        status.Text = "no config '" .. name .. "'"
+    end
+end)
+
+local browseIdx = 0
+buttonPair("Browse", function()
+    local names = listConfigs()
+    if #names == 0 then status.Text = "no saved configs" return end
+    browseIdx = browseIdx % #names + 1
+    nameBox.Text = names[browseIdx]
+    status.Text = ("%d of %d"):format(browseIdx, #names)
+end, "Delete", function()
+    if not hasFS() then status.Text = "no file access" return end
+    local name = sanitize(nameBox.Text)
+    if not isfile(cfgPath(name)) then status.Text = "no config '" .. name .. "'" return end
+    local ok = pcall(function() delfile(cfgPath(name)) end)
+    status.Text = ok and ("deleted " .. name) or "delete failed"
+end)
+
+-- Startup restore. Runs after the panel exists so the rows come up showing the loaded
+-- values rather than the built-in defaults.
+if loadConfig(activeConfig) then
+    refreshAll()
+    syncPanel()
+    nameBox.Text = activeConfig
+    status.Text  = "auto-loaded " .. activeConfig
+end
+
+fitScroller()
+
+--==[ INTRO ]==--
+-- Fade to black, sign it, fade back with the panel parked middle-left. Runs on its own
+-- thread so the aimbot is already live behind the veil.
+frame.AnchorPoint = Vector2.new(0, 0.5)
+frame.Visible     = false
+
+local INTRO_TEXT = "MADE BY SEG"
+
+task.spawn(function()
+    -- Its own ScreenGui: the veil has to ignore the topbar inset to cover the whole
+    -- screen, but the panel must keep respecting it or dragging would be off by the
+    -- inset height against the mouse.
+    local introGui = Instance.new("ScreenGui")
+    introGui.Name = "UNIVERSAL_INTRO"
+    introGui.IgnoreGuiInset = true
+    introGui.DisplayOrder = 999
+    introGui.ResetOnSpawn = false
+    pcall(function() introGui.Parent = CoreGui end)
+    if not introGui.Parent then introGui.Parent = LP:WaitForChild("PlayerGui") end
+
+    local veil = mk("Frame", {
+        Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.new(0, 0, 0),
+        BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 100,
+    }, introGui)
+    -- Rule that draws itself out from the centre, with the wordmark typed above it.
+    local rule = mk("Frame", {
+        Size = UDim2.fromOffset(0, 1), Position = UDim2.fromScale(0.5, 0.5),
+        AnchorPoint = Vector2.new(0.5, 0.5), BackgroundColor3 = C.txt,
+        BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 101,
+    }, veil)
+    local mark = mk("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 44), Position = UDim2.new(0, 0, 0.5, -30),
+        AnchorPoint = Vector2.new(0, 0.5), BackgroundTransparency = 1,
+        Text = "", Font = TITLE, TextSize = 26, TextColor3 = C.txt, ZIndex = 101,
+    }, veil)
+
+    local function tween(obj, props, secs, style)
+        TweenService:Create(obj, TweenInfo.new(secs, style or Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
+    end
+
+    tween(veil, { BackgroundTransparency = 0 }, 0.5)
+    task.wait(0.55)
+
+    rule.BackgroundTransparency = 0
+    tween(rule, { Size = UDim2.fromOffset(260, 1) }, 0.7, Enum.EasingStyle.Quint)
+    task.wait(0.35)
+
+    for i = 1, #INTRO_TEXT do
+        mark.Text = INTRO_TEXT:sub(1, i) .. "_"
+        task.wait(0.07)
+    end
+    for _ = 1, 3 do
+        mark.Text = INTRO_TEXT;        task.wait(0.22)
+        mark.Text = INTRO_TEXT .. "_"; task.wait(0.22)
+    end
+    mark.Text = INTRO_TEXT
+
+    tween(mark, { TextTransparency = 1 }, 0.45)
+    tween(rule, { Size = UDim2.fromOffset(0, 1), BackgroundTransparency = 1 }, 0.5, Enum.EasingStyle.Quint)
+    task.wait(0.55)
+
+    tween(veil, { BackgroundTransparency = 1 }, 0.6)
+    -- Panel rides in from off the left edge as the screen comes back.
+    frame.Position = UDim2.new(0, -W - 30, 0.5, SPAWN_Y)
+    syncPanel(true)
+    task.wait(SLIDE_TIME + 0.15)
+    introGui:Destroy()
+end)
+
+--==[ UNLOAD ]==--
+_env.UNIVERSAL_UNLOAD = function()
+    pcall(function() releaseMouse() end)
+    pcall(function() RunService:UnbindFromRenderStep("UNIVERSAL_AIM") end)
+    for _, c in ipairs(conns)    do pcall(function() c:Disconnect() end) end
+    for _, d in ipairs(drawings) do pcall(function() d:Remove() end) end
+    pcall(function() chamsFolder:Destroy() end)
+    for _, name in ipairs({ "UNIVERSAL", "UNIVERSAL_INTRO" }) do
+        local g = CoreGui:FindFirstChild(name); if g then g:Destroy() end
+    end
+    _env.UNIVERSAL_UNLOAD = nil
+end
+
+print("[seg homemade] loaded - aimbot + trigger + ESP")
